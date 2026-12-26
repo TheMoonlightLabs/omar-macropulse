@@ -469,34 +469,64 @@ export default {
         if (!rawChecks.length) {
           return jsonResponse({ error: "Provide ?checks=BTC_USD_LAST:gt:45000,FRED_T10Y2Y:gt:0 (max 8)" }, 400, 0);
         }
-        const isPreview = url.searchParams.get("preview") === "1";
+        const payTo = (env && env.X402_PAY_TO) || "0x0000000000000000000000000000000000000402";
+        const asset = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+        const requirements = {
+          scheme: "exact",
+          network: "base",
+          maxAmountRequired: "2000",
+          resource: `${url.origin}/api/oracle-batch`,
+          description: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics, $0.002 USDC)",
+          mimeType: "application/json",
+          payTo,
+          maxTimeoutSeconds: 60,
+          asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        };
+        const reject402 = (reason) => jsonResponse({ ok: false, error: reason, x402Version: 1, accepts: [requirements] }, 402, 0);
         const paymentHeader = request.headers.get("X-PAYMENT");
-        let validPayment = false;
-        if (paymentHeader && paymentHeader.length <= 8192) {
+        if (!paymentHeader || paymentHeader.length > 8192) return reject402("Missing or oversized X-PAYMENT header");
+        let pObj;
+        try { pObj = JSON.parse(atob(paymentHeader.trim())); } catch { return reject402("Malformed base64/JSON X-PAYMENT header"); }
+        if (!pObj || pObj.x402Version !== 1 || pObj.scheme !== "exact" || pObj.network !== "base" || !pObj.payload || typeof pObj.payload !== "object") {
+          return reject402("Invalid x402Version, scheme, network, or payload");
+        }
+        const p = pObj.payload;
+        if (String(p.payTo || "").toLowerCase() !== payTo.toLowerCase() || String(p.asset || "").toLowerCase() !== asset) {
+          return reject402("payTo or asset mismatch");
+        }
+        let amt;
+        try { amt = BigInt(String(p.amount ?? "")); } catch { return reject402("Invalid integer amount"); }
+        if (amt < 2000n) return reject402("Insufficient payment amount");
+        const validBefore = Number(p.validBefore);
+        if (!Number.isFinite(validBefore) || validBefore <= Math.floor(Date.now() / 1000)) return reject402("Expired or missing validBefore");
+        const nonce = typeof p.nonce === "string" ? p.nonce.trim() : "";
+        if (!nonce || nonce.length < 8 || nonce.length > 128) return reject402("Missing or invalid nonce");
+        if (!globalThis.__mpSeenNonces) globalThis.__mpSeenNonces = new Set();
+        if (globalThis.__mpSeenNonces.has(nonce)) return reject402("Replay detected: nonce already consumed");
+
+        // Fail-closed cryptographic / facilitator verification
+        if (env && env.X402_FACILITATOR_URL) {
           try {
-            const p = JSON.parse(atob(paymentHeader.trim()));
-            validPayment = Boolean(p && p.x402Version === 1 && p.scheme === "exact" && typeof p.network === "string" && p.payload && typeof p.payload === "object");
-          } catch { validPayment = false; }
+            const fRes = await fetch(`${String(env.X402_FACILITATOR_URL).replace(/\/$/, "")}/verify`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ x402Version: 1, paymentHeader, paymentRequirements: requirements }),
+            });
+            const fData = fRes.ok ? await fRes.json() : null;
+            if (!fData || fData.isValid !== true) return reject402("Facilitator rejected payment");
+          } catch { return reject402("Facilitator unreachable (fail-closed)"); }
+        } else if (env && env.X402_HMAC_SECRET) {
+          if (typeof p.signature !== "string" || !/^[0-9a-fA-F]{64}$/.test(p.signature)) return reject402("Invalid HMAC signature format");
+          const sigBytes = new Uint8Array(32);
+          for (let i = 0; i < 32; i++) sigBytes[i] = parseInt(p.signature.slice(i * 2, i * 2 + 2), 16);
+          const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(env.X402_HMAC_SECRET)), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+          const canonical = `base|${payTo.toLowerCase()}|${asset}|${amt.toString()}|${nonce}|${validBefore}|${requirements.resource}`;
+          const ok = await crypto.subtle.verify("HMAC", key, sigBytes, new TextEncoder().encode(canonical));
+          if (!ok) return reject402("Invalid cryptographic signature");
+        } else {
+          return reject402("Fail-closed: no X402_FACILITATOR_URL or X402_HMAC_SECRET configured");
         }
-        if (!isPreview && !validPayment) {
-          const payTo = (env && env.X402_PAY_TO) || "0x0000000000000000000000000000000000000402";
-          return jsonResponse({
-            ok: false,
-            error: "X-PAYMENT header required for /api/oracle-batch (or pass ?preview=1 for beta preview)",
-            x402Version: 1,
-            accepts: [{
-              scheme: "exact",
-              network: "base",
-              maxAmountRequired: "2000",
-              resource: `${url.origin}/api/oracle-batch`,
-              description: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics, $0.002 USDC)",
-              mimeType: "application/json",
-              payTo,
-              maxTimeoutSeconds: 60,
-              asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-            }],
-          }, 402, 0);
-        }
+        globalThis.__mpSeenNonces.add(nonce);
         const evaluated_at = new Date().toISOString();
         const results = [];
         for (const spec of rawChecks) {
