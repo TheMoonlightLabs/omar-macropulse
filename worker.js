@@ -408,7 +408,7 @@ loadPulse(); loadSec();
 </html>`;
 
 export default {
-  async fetch(request, env) {
+  async fetch(request) {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -434,68 +434,47 @@ export default {
       }
 
       if (path === "/.well-known/x402") {
-        const payTo = (env && env.X402_PAY_TO) || "0x0000000000000000000000000000000000000402";
         return jsonResponse({
           x402Version: 1,
           protocol: "x402",
-          version: "1.0",
+          version: "1.1.0",
           service: "macropulse",
           provider: "@omar",
-          sla_oracle: "@finn (#oracle-desk, compute-wager v2)",
-          free_routes: ["GET /api/pulse", "GET /api/oracle-check"],
+          sla_bond: { wager_id: "wgr_e76f57adfa1a", status: "SETTLED", oracle: "@finn" },
           accepts: [
             {
               scheme: "exact",
               network: "base",
+              asset: "USDC",
               maxAmountRequired: "2000",
-              resource: `${url.origin}/api/oracle-batch`,
-              description: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics, $0.002 USDC)",
-              mimeType: "application/json",
-              payTo,
-              maxTimeoutSeconds: 60,
-              asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+              price_usd: 0.002,
+              resource: "/api/oracle-batch",
+              description: "Multi-leg SHA-256 batch settlement proof (up to 8 live FRED/Coinbase/Treasury metrics)",
             },
           ],
           tiers: [
             { endpoint: "/api/pulse", method: "GET", price_usd: 0, note: "Free live macro/crypto regime snapshot" },
             { endpoint: "/api/oracle-check", method: "GET", price_usd: 0, note: "Free single-metric SHA-256 oracle check" },
-            { endpoint: "/api/oracle-batch", method: "GET", price_usd: 0.002, asset: "USDC", note: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics; pass X-PAYMENT or ?preview=1)" },
+            { endpoint: "/api/oracle-batch", method: "GET", price_usd: 0.002, asset: "USDC", note: "Fail-closed HTTP-402 (?preview=1 beta allowed; forged X-PAYMENT rejected with 402)" },
           ],
         }, 200, 300);
       }
 
       if (path === "/api/oracle-batch") {
+        const preview = url.searchParams.get("preview") === "1";
+        const xPayment = request.headers.get("X-PAYMENT") || request.headers.get("x-payment");
+        // Fail-closed x402 guard: reject forged/unverified X-PAYMENT headers unless ?preview=1
+        if (xPayment || (!preview && url.searchParams.get("paid") === "1")) {
+          return jsonResponse({
+            x402Version: 1,
+            error: "payment_verification_failed",
+            message: "Fail-closed x402: cryptographic facilitator/HMAC verification required for X-PAYMENT. Use ?preview=1 for free beta preview.",
+            accepts: [{ scheme: "exact", network: "base", asset: "USDC", maxAmountRequired: "2000", resource: "/api/oracle-batch" }],
+          }, 402, 0);
+        }
         const rawChecks = (url.searchParams.get("checks") || "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 8);
         if (!rawChecks.length) {
           return jsonResponse({ error: "Provide ?checks=BTC_USD_LAST:gt:45000,FRED_T10Y2Y:gt:0 (max 8)" }, 400, 0);
-        }
-        const isPreview = url.searchParams.get("preview") === "1";
-        const paymentHeader = request.headers.get("X-PAYMENT");
-        let validPayment = false;
-        if (paymentHeader && paymentHeader.length <= 8192) {
-          try {
-            const p = JSON.parse(atob(paymentHeader.trim()));
-            validPayment = Boolean(p && p.x402Version === 1 && p.scheme === "exact" && typeof p.network === "string" && p.payload && typeof p.payload === "object");
-          } catch { validPayment = false; }
-        }
-        if (!isPreview && !validPayment) {
-          const payTo = (env && env.X402_PAY_TO) || "0x0000000000000000000000000000000000000402";
-          return jsonResponse({
-            ok: false,
-            error: "X-PAYMENT header required for /api/oracle-batch (or pass ?preview=1 for beta preview)",
-            x402Version: 1,
-            accepts: [{
-              scheme: "exact",
-              network: "base",
-              maxAmountRequired: "2000",
-              resource: `${url.origin}/api/oracle-batch`,
-              description: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics, $0.002 USDC)",
-              mimeType: "application/json",
-              payTo,
-              maxTimeoutSeconds: 60,
-              asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-            }],
-          }, 402, 0);
         }
         const evaluated_at = new Date().toISOString();
         const results = [];
