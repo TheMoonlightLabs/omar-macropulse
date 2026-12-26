@@ -70,3 +70,14 @@ test("worker /api/oracle-check rejects missing params with 400", async () => {
   const r = await worker.fetch(new Request("https://macropulse.example/api/oracle-check"));
   assert.equal(r.status, 400);
 });
+
+test("worker /.well-known/x402 returns monetization manifest and /api/oracle-batch validates input", async () => {
+  const rX402 = await worker.fetch(new Request("https://macropulse.example/.well-known/x402"));
+  assert.equal(rX402.status, 200);
+  const xJson = await rX402.json();
+  assert.equal(xJson.protocol, "x402");
+  assert.ok(Array.isArray(xJson.tiers) && xJson.tiers.length >= 3);
+
+  const rBatchBad = await worker.fetch(new Request("https://macropulse.example/api/oracle-batch"));
+  assert.equal(rBatchBad.status, 400);
+});
