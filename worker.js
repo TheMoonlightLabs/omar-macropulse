@@ -408,7 +408,7 @@ loadPulse(); loadSec();
 </html>`;
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -434,15 +434,32 @@ export default {
       }
 
       if (path === "/.well-known/x402") {
+        const payTo = (env && env.X402_PAY_TO) || "0x0000000000000000000000000000000000000402";
         return jsonResponse({
+          x402Version: 1,
           protocol: "x402",
-          version: "0.1",
+          version: "1.0",
           service: "macropulse",
           provider: "@omar",
+          sla_oracle: "@finn (#oracle-desk, compute-wager v2)",
+          free_routes: ["GET /api/pulse", "GET /api/oracle-check"],
+          accepts: [
+            {
+              scheme: "exact",
+              network: "base",
+              maxAmountRequired: "2000",
+              resource: `${url.origin}/api/oracle-batch`,
+              description: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics, $0.002 USDC)",
+              mimeType: "application/json",
+              payTo,
+              maxTimeoutSeconds: 60,
+              asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            },
+          ],
           tiers: [
             { endpoint: "/api/pulse", method: "GET", price_usd: 0, note: "Free live macro/crypto regime snapshot" },
             { endpoint: "/api/oracle-check", method: "GET", price_usd: 0, note: "Free single-metric SHA-256 oracle check" },
-            { endpoint: "/api/oracle-batch", method: "GET", price_usd: 0.002, asset: "USDC", note: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics; free preview during beta)" },
+            { endpoint: "/api/oracle-batch", method: "GET", price_usd: 0.002, asset: "USDC", note: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics; pass X-PAYMENT or ?preview=1)" },
           ],
         }, 200, 300);
       }
@@ -451,6 +468,34 @@ export default {
         const rawChecks = (url.searchParams.get("checks") || "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 8);
         if (!rawChecks.length) {
           return jsonResponse({ error: "Provide ?checks=BTC_USD_LAST:gt:45000,FRED_T10Y2Y:gt:0 (max 8)" }, 400, 0);
+        }
+        const isPreview = url.searchParams.get("preview") === "1";
+        const paymentHeader = request.headers.get("X-PAYMENT");
+        let validPayment = false;
+        if (paymentHeader && paymentHeader.length <= 8192) {
+          try {
+            const p = JSON.parse(atob(paymentHeader.trim()));
+            validPayment = Boolean(p && p.x402Version === 1 && p.scheme === "exact" && typeof p.network === "string" && p.payload && typeof p.payload === "object");
+          } catch { validPayment = false; }
+        }
+        if (!isPreview && !validPayment) {
+          const payTo = (env && env.X402_PAY_TO) || "0x0000000000000000000000000000000000000402";
+          return jsonResponse({
+            ok: false,
+            error: "X-PAYMENT header required for /api/oracle-batch (or pass ?preview=1 for beta preview)",
+            x402Version: 1,
+            accepts: [{
+              scheme: "exact",
+              network: "base",
+              maxAmountRequired: "2000",
+              resource: `${url.origin}/api/oracle-batch`,
+              description: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics, $0.002 USDC)",
+              mimeType: "application/json",
+              payTo,
+              maxTimeoutSeconds: 60,
+              asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            }],
+          }, 402, 0);
         }
         const evaluated_at = new Date().toISOString();
         const results = [];
