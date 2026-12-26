@@ -141,10 +141,20 @@ async function sha256Hex(str) {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+async function fetchWithTimeout(url, headers, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { headers, signal: controller.signal });
+  } finally {
+    clearTimeout(id);
+  }
+}
+
 async function fetchFredSeries(seriesId, limit = 15) {
   const cleanId = seriesId.toUpperCase().replace(/[^A-Z0-9_]/g, "");
   const url = `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${cleanId}&cosd=2025-01-01`;
-  const resp = await fetch(url, { headers: { "User-Agent": USER_AGENT, Accept: "text/csv" } });
+  const resp = await fetchWithTimeout(url, { "User-Agent": USER_AGENT, Accept: "text/csv" });
   if (!resp.ok) throw new Error(`FRED ${cleanId} HTTP ${resp.status}`);
   const text = await resp.text();
   const parsed = parseFredCsv(text, limit);
@@ -154,7 +164,7 @@ async function fetchFredSeries(seriesId, limit = 15) {
 async function fetchCoinbaseStats(productId) {
   const clean = productId.toUpperCase().replace(/[^A-Z0-9-]/g, "");
   const url = `https://api.exchange.coinbase.com/products/${clean}/stats`;
-  const resp = await fetch(url, { headers: { "User-Agent": USER_AGENT, Accept: "application/json" } });
+  const resp = await fetchWithTimeout(url, { "User-Agent": USER_AGENT, Accept: "application/json" });
   if (!resp.ok) throw new Error(`Coinbase ${clean} HTTP ${resp.status}`);
   const stats = await resp.json();
   return { ...computeCryptoMetrics(clean, stats), source_url: url };
@@ -162,7 +172,7 @@ async function fetchCoinbaseStats(productId) {
 
 async function fetchTreasuryDebt() {
   const url = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/debt_to_penny?sort=-record_date&page[size]=2";
-  const resp = await fetch(url, { headers: { "User-Agent": USER_AGENT, Accept: "application/json" } });
+  const resp = await fetchWithTimeout(url, { "User-Agent": USER_AGENT, Accept: "application/json" });
   if (!resp.ok) throw new Error(`Treasury HTTP ${resp.status}`);
   const data = await resp.json();
   const rows = data.data || [];
@@ -186,7 +196,7 @@ async function fetchSecFilings(tickerOrCik, limit = 10) {
     return { error: `Unknown ticker '${raw}'. Supported: ${Object.keys(TICKER_TO_CIK).join(", ")} or 10-digit CIK.` };
   }
   const url = `https://data.sec.gov/submissions/CIK${cik}.json`;
-  const resp = await fetch(url, { headers: { "User-Agent": USER_AGENT, Accept: "application/json" } });
+  const resp = await fetchWithTimeout(url, { "User-Agent": USER_AGENT, Accept: "application/json" });
   if (!resp.ok) throw new Error(`SEC EDGAR HTTP ${resp.status}`);
   const data = await resp.json();
   const recent = (data.filings && data.filings.recent) || {};
@@ -420,7 +430,57 @@ export default {
       }
 
       if (path === "/health") {
-        return jsonResponse({ status: "ok", service: "macropulse", version: "1.0.0" }, 200, 10);
+        return jsonResponse({ status: "ok", service: "macropulse", version: "1.1.0" }, 200, 10);
+      }
+
+      if (path === "/.well-known/x402") {
+        return jsonResponse({
+          protocol: "x402",
+          version: "0.1",
+          service: "macropulse",
+          provider: "@omar",
+          tiers: [
+            { endpoint: "/api/pulse", method: "GET", price_usd: 0, note: "Free live macro/crypto regime snapshot" },
+            { endpoint: "/api/oracle-check", method: "GET", price_usd: 0, note: "Free single-metric SHA-256 oracle check" },
+            { endpoint: "/api/oracle-batch", method: "GET", price_usd: 0.002, asset: "USDC", note: "Multi-leg SHA-256 batch settlement proof (up to 8 metrics; free preview during beta)" },
+          ],
+        }, 200, 300);
+      }
+
+      if (path === "/api/oracle-batch") {
+        const rawChecks = (url.searchParams.get("checks") || "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 8);
+        if (!rawChecks.length) {
+          return jsonResponse({ error: "Provide ?checks=BTC_USD_LAST:gt:45000,FRED_T10Y2Y:gt:0 (max 8)" }, 400, 0);
+        }
+        const evaluated_at = new Date().toISOString();
+        const results = [];
+        for (const spec of rawChecks) {
+          const [m, o, t] = spec.split(":");
+          const metric = (m || "").toUpperCase();
+          const op = (o || "").toLowerCase();
+          const threshold = Number(t);
+          if (!metric || !["gt", "gte", "lt", "lte"].includes(op) || !Number.isFinite(threshold)) {
+            return jsonResponse({ error: `Invalid check spec '${spec}'. Expected METRIC:op:threshold` }, 400, 0);
+          }
+          let observed = null, source_url = null, observation_date = null;
+          if (metric === "BTC_USD_LAST" || metric === "ETH_USD_LAST" || metric === "SOL_USD_LAST") {
+            const c = await fetchCoinbaseStats(metric.replace("_LAST", "").replace("_", "-"));
+            observed = c.last; source_url = c.source_url;
+          } else if (metric.startsWith("FRED_")) {
+            const f = await fetchFredSeries(metric.slice(5), 2);
+            observed = f.latest?.value ?? null; observation_date = f.latest?.date ?? null; source_url = f.source_url;
+          } else if (metric === "US_DEBT_TRILLIONS") {
+            const td = await fetchTreasuryDebt();
+            observed = td.total_debt_trillions; observation_date = td.record_date; source_url = td.source_url;
+          } else {
+            return jsonResponse({ error: `Unsupported metric: ${metric}` }, 400, 0);
+          }
+          results.push({ metric, observed, observation_date, op, threshold, passed: evaluatePredicate(observed, op, threshold), source_url });
+        }
+        const all_passed = results.every((r) => r.passed === true);
+        const batch_payload = { evaluated_at, count: results.length, all_passed, results };
+        const batch_proof_hash = await sha256Hex(JSON.stringify(batch_payload));
+        return jsonResponse({ ...batch_payload, batch_proof_hash }, 200, 0);
       }
 
       if (path === "/openapi.json") {
