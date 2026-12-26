@@ -80,4 +80,9 @@ test("worker /.well-known/x402 returns monetization manifest and /api/oracle-bat
 
   const rBatchBad = await worker.fetch(new Request("https://macropulse.example/api/oracle-batch"));
   assert.equal(rBatchBad.status, 400);
+
+  const rForged = await worker.fetch(new Request("https://macropulse.example/api/oracle-batch?checks=BTC_USD_LAST:gt:1", {
+    headers: { "X-PAYMENT": "eyJmb3JnZWQiOnRydWV9" },
+  }));
+  assert.equal(rForged.status, 402);
 });
