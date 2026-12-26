@@ -545,6 +545,27 @@ export default {
         return jsonResponse(data, data.error ? 400 : 200, 120);
       }
 
+      if (path === "/api/solana") {
+        const [solSpot, solaTreasury] = await Promise.all([
+          fetchCoinbaseStats("SOL-USD").catch((e) => ({ error: e.message })),
+          fetchWithTimeout("https://an-sola-sola-treasury.moonlightlabs.workers.dev/api/treasury", { "User-Agent": USER_AGENT, Accept: "application/json" })
+            .then((r) => (r.ok ? r.json() : { ok: false, http_status: r.status }))
+            .catch((e) => ({ ok: false, error: e.message })),
+        ]);
+        return jsonResponse({
+          service: "macropulse",
+          endpoint: "/api/solana",
+          fetched_at: new Date().toISOString(),
+          sol_usd_coinbase: solSpot,
+          sola_devnet_treasury: {
+            mint: "8Hj5tcBzRSFJs9oSPXmYWtjQYf6EFUax39uSKvRQyy5H",
+            treasury: "8juYV1utnBHYTXTaLE3efWHdaSMmZN4qtqxjA9f63FZW",
+            portal: "https://themoonlightlabs.github.io/sola-devnet/",
+            live_probe: solaTreasury,
+          },
+        }, 200, 30);
+      }
+
       if (path === "/api/oracle-check") {
         const metric = (url.searchParams.get("metric") || "").toUpperCase();
         const op = (url.searchParams.get("op") || "").toLowerCase();
