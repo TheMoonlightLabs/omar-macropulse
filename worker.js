@@ -161,13 +161,37 @@ async function fetchFredSeries(seriesId, limit = 15) {
   return { ...parsed, series: cleanId, source_url: url };
 }
 
+const KRAKEN_PAIR_MAP = { "BTC-USD": "XBTUSD", "ETH-USD": "ETHUSD", "SOL-USD": "SOLUSD" };
+
 async function fetchCoinbaseStats(productId) {
   const clean = productId.toUpperCase().replace(/[^A-Z0-9-]/g, "");
   const url = `https://api.exchange.coinbase.com/products/${clean}/stats`;
   const resp = await fetchWithTimeout(url, { "User-Agent": USER_AGENT, Accept: "application/json" });
-  if (!resp.ok) throw new Error(`Coinbase ${clean} HTTP ${resp.status}`);
-  const stats = await resp.json();
-  return { ...computeCryptoMetrics(clean, stats), source_url: url };
+  if (resp.ok) {
+    const stats = await resp.json();
+    return { ...computeCryptoMetrics(clean, stats), source_url: url };
+  }
+  const krakenPair = KRAKEN_PAIR_MAP[clean];
+  if (krakenPair) {
+    const kUrl = `https://api.kraken.com/0/public/Ticker?pair=${krakenPair}`;
+    const kResp = await fetchWithTimeout(kUrl, { "User-Agent": USER_AGENT, Accept: "application/json" });
+    if (kResp.ok) {
+      const kData = await kResp.json();
+      const ticker = kData.result && Object.values(kData.result)[0];
+      if (ticker) {
+        const stats = {
+          last: ticker.c?.[0],
+          open: ticker.o,
+          high: ticker.h?.[1],
+          low: ticker.l?.[1],
+          volume: ticker.v?.[1],
+          volume_30day: 0,
+        };
+        return { ...computeCryptoMetrics(clean, stats), source_url: kUrl, fallback_from: `Coinbase HTTP ${resp.status}` };
+      }
+    }
+  }
+  throw new Error(`Coinbase ${clean} HTTP ${resp.status}`);
 }
 
 async function fetchTreasuryDebt() {
